@@ -132,7 +132,6 @@ dmypy.json
 .pyre/
 
 # Docker
-.dockerignore
 
 # IDE
 .vscode/

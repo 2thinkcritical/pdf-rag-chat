@@ -1,93 +1,71 @@
 services:
   postgres:
     image: postgres:15-alpine
-    container_name: chat-postgres
-    ports:
-      - "${POSTGRES_PORT}:5432"
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-chatdb}
+      POSTGRES_USER: ${POSTGRES_USER:-chatuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    networks:
-      - chat-network
-    restart: unless-stopped
-
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: chat-cloudflared
-    command: tunnel --url http://nginx:80
-    depends_on:
-      - nginx
-    networks:
-      - chat-network
-    restart: unless-stopped
-
-  nginx:
-    build:
-      context: .
-      dockerfile: Dockerfile.nginx
-    container_name: chat-nginx
-    ports:
-      - "80:80"
-    depends_on:
-      - backend
-      - frontend
-    networks:
-      - chat-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: chat-backend
-    # Убираем прямой доступ к порту - теперь только через nginx
-    # ports:
-    #   - "8000:8000"
+    env_file: .env
     environment:
-      - PYTHONUNBUFFERED=1
-      - ANONYMIZED_TELEMETRY=False
-      - POSTGRES_DB=${POSTGRES_DB}
-      - POSTGRES_USER=${POSTGRES_USER}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-      - POSTGRES_HOST=${POSTGRES_HOST}
-      - POSTGRES_PORT=${POSTGRES_PORT}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      VECTOR_DB_PATH: /app/vector_db
+      ANONYMIZED_TELEMETRY: "False"
     volumes:
-      - ./app:/app/app
       - vector_db_data:/app/vector_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - postgres
-    networks:
-      - chat-network
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      start_period: 300s
+      retries: 6
     restart: unless-stopped
 
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-    container_name: chat-frontend
-    # Убираем прямой доступ к порту - теперь только через nginx
-    # ports:
-    #   - "7860:7860"
     environment:
-      - PYTHONUNBUFFERED=1
-      - API_BASE_URL=http://nginx/api
-    volumes:
-      - ./frontend:/app/frontend
+      API_BASE_URL: http://backend:8000
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
+      FRONTEND_HOST: 0.0.0.0
+      GRADIO_ANALYTICS_ENABLED: "False"
     depends_on:
-      - backend
-    networks:
-      - chat-network
+      backend:
+        condition: service_healthy
     restart: unless-stopped
 
-networks:
-  chat-network:
-    driver: bridge
+  nginx:
+    build:
+      context: .
+      dockerfile: Dockerfile.nginx
+    ports:
+      - "127.0.0.1:${NGINX_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    restart: unless-stopped
 
 volumes:
   vector_db_data:
-  postgres_data: 
+  postgres_data:

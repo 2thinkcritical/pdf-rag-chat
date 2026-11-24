@@ -1,4 +1,7 @@
+"""Bounded retrieval and answer generation; content is not written to application logs."""
+
 import logging
+import time
 
 from langchain.prompts import ChatPromptTemplate, PromptTemplate
 from langchain.retrievers import MultiQueryRetriever
@@ -6,127 +9,56 @@ from langchain.schema.output_parser import StrOutputParser
 from langchain_community.chat_models import ChatOpenAI
 from langchain_community.vectorstores import Chroma
 
-from app.callbacks import MultiQueryLoggingCallback, QuestionLoggingCallback
-from app.config import (
-    get_llm_model,
-    get_llm_temperature,
-    get_search_k,
-)
+from app.config import config
+from app.prompts import get_prompt
 
-from .prompts import get_prompt
-
-# Настройка логирования
 logger = logging.getLogger(__name__)
+MAX_CONTEXT_CHARS = 24000
 
 
 def process_question(question: str, vector_db: Chroma) -> str:
-    """
-    Обрабатывает вопрос пользователя с использованием RAG (Retrieval Augmented Generation).
-
-    Args:
-        question: Вопрос пользователя
-        vector_db: Векторная база данных Chroma
-
-    Returns:
-        str: Ответ на вопрос на основе найденных документов
-    """
-    logger.info("=== Starting RAG processing ===")
-    logger.info(f"Original question: {question}")
-
-    # Получаем настройки LLM из конфигурации
-    selected_model = get_llm_model()
-
-    logger.info(f"Model: {selected_model}")
-
-    # Инициализируем колбэки
-    question_callback = QuestionLoggingCallback()
-    mqr_callback = MultiQueryLoggingCallback()
-    mqr_callback.original_question = question
-
-    callbacks = [question_callback, mqr_callback]
-
-    # 1) LLM для MQR и финального ответа
+    start = time.monotonic()
     llm = ChatOpenAI(
-        model=selected_model,
-        temperature=get_llm_temperature(),
-        callbacks=callbacks,
+        model=config.LLM_MODEL,
+        temperature=config.LLM_TEMPERATURE,
+        timeout=30,
+        max_retries=1,
+        max_tokens=1200,
     )
-
-    # 2) Промпт для мульти-запросов
-    query_prompt_text = get_prompt("multi_query_retriever")
-    if query_prompt_text is None:
-        raise ValueError("Не удалось загрузить промпт multi_query_retriever")
-
-    QUERY_PROMPT = PromptTemplate(
-        input_variables=["question"],
-        template=query_prompt_text,
-    )
-
-    # 3) Ретривер с MQR
+    query_prompt = get_prompt("multi_query_retriever")
+    rag_prompt = get_prompt("rag_prompt")
+    if query_prompt is None or rag_prompt is None:
+        raise RuntimeError("Required RAG prompt is missing")
     retriever = MultiQueryRetriever.from_llm(
-        vector_db.as_retriever(search_kwargs={"k": get_search_k()}),
+        vector_db.as_retriever(search_kwargs={"k": config.SEARCH_K}),
         llm,
-        prompt=QUERY_PROMPT,
+        prompt=PromptTemplate(input_variables=["question"], template=query_prompt),
         include_original=True,
     )
-
-    # -------- НОВОЕ: сначала запускаем ретривер → логируем чанки -----------------
-    docs = retriever.invoke(
-        question, config={"callbacks": callbacks}
-    )  # список документов
-
-    logger.info("Top-K chunks selected:")
-    for d in docs:
-        cid = d.metadata.get("chunk_id")
-        cite = d.metadata.get("citation")
-        preview = d.page_content.replace("\n", " ")[:60] + "…"
-        logger.info(f"  {cid:<12} {cite:<10} {preview}")
-
-    # Строим строку контекста так же, как это делает format_docs()
-    context_parts = []
-    for d in docs:
-        m = d.metadata
-        context_part = (
-            f"[{m['citation']}]  "
-            f"title: {m.get('title', '').strip()}  |  "
-            f"part: {m.get('part')}{m.get('subpart', '') or ''}  |  "
-            f"pages: {m.get('page_start')}-{m.get('page_end')}\n"
-            f"{d.page_content.strip()}"
+    documents = retriever.invoke(question)
+    parts: list[str] = []
+    length = 0
+    for document in documents:
+        metadata = document.metadata
+        part = (
+            f"[{metadata['citation']}, p.{metadata['page_start']}] "
+            f"Part {metadata['part']}, Subpart {metadata['subpart']}\n{document.page_content}"
         )
-        context_parts.append(context_part)
-
-    context_str = "\n\n".join(context_parts)
-    logger.info(f"Context: {context_str}")
-
-    # 4) RAG промпт
-    rag_prompt_text = get_prompt("rag_prompt")
-    if rag_prompt_text is None:
-        raise ValueError("Не удалось загрузить промпт rag_prompt")
-
-    RAG_PROMPT = ChatPromptTemplate.from_template(rag_prompt_text)
-
-    messages = RAG_PROMPT.format_messages(context=context_str, question=question)
-
-    # Логируем финальный промпт
-    logger.info("Final RAG prompt:")
-    for i, message in enumerate(messages):
-        logger.info(f"Message {i + 1} ({message.type}): {message.content}")
-
-    # 5) Запрашиваем LLM и парсим ответ
-    raw_response = llm.invoke(messages, config={"callbacks": callbacks})
-    response: str = StrOutputParser().invoke(raw_response)
-
-    logger.info("LLM raw response:")
-    logger.info(f"Content: {raw_response.content}")
-    logger.info("Final parsed response generated")
-
-    # Финальное логирование всех вопросов
-    logger.info("=== Question Summary ===")
-    logger.info(f"Original question: {question}")
-    if mqr_callback.reformulated_questions:
-        logger.info("Reformulated questions:")
-        for i, q in enumerate(mqr_callback.reformulated_questions, 1):
-            logger.info(f"  {i}. {q}")
-    logger.info("=== End RAG processing ===")
-
-    return response
+        if length + len(part) > MAX_CONTEXT_CHARS:
+            break
+        parts.append(part)
+        length += len(part)
+        if len(parts) >= config.SEARCH_K:
+            break
+    if not parts:
+        return "I don't know."
+    messages = ChatPromptTemplate.from_template(rag_prompt).format_messages(
+        context="\n\n".join(parts), question=question
+    )
+    answer: str = StrOutputParser().invoke(llm.invoke(messages))
+    logger.info(
+        "Answer generated: chunks=%d elapsed_seconds=%.3f",
+        len(parts),
+        time.monotonic() - start,
+    )
+    return answer
