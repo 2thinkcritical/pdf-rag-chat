@@ -1,28 +1,74 @@
-import logging
-from datetime import datetime
+"""HTTP API for a private, single-user document chat."""
 
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import BaseModel
+import logging
+import secrets
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import AsyncIterator, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import get_document_path
+from app.config import config, get_document_path
 from app.database import Message as DBMessage
 from app.database import get_db, init_db
 from app.document_utils import get_pdf_info
 from app.process_question import process_question
 from app.vector_store import get_vector_db, initialize_vector_db
 
-# Настройка логирования
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+bearer = HTTPBearer(auto_error=False)
+rag_slot = threading.BoundedSemaphore(1)
 
-app = FastAPI(title="Чат с документом API", version="1.0.0")
+
+def require_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> None:
+    if not config.API_TOKEN:
+        raise HTTPException(status_code=503, detail="API access is not configured")
+    if credentials is None or not secrets.compare_digest(
+        credentials.credentials, config.API_TOKEN
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid API token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    if len(config.API_TOKEN) < 32:
+        raise RuntimeError("API_TOKEN must contain at least 32 characters")
+    if not 1 <= config.SEARCH_K <= 20:
+        raise RuntimeError("SEARCH_K must be between 1 and 20")
+    if not 0 <= config.CHUNK_OVERLAP < config.CHUNK_SIZE <= 12000:
+        raise RuntimeError("Require 0 <= CHUNK_OVERLAP < CHUNK_SIZE <= 12000")
+    # Startup runs before requests are accepted.
+    init_db()
+    initialize_vector_db()
+    yield
+
+
+app = FastAPI(title="Raft document chat", version="1.1.0", lifespan=lifespan)
 
 
 class Message(BaseModel):
-    text: str
-    timestamp: datetime
-    user_id: str = "user"
+    text: str = Field(min_length=1, max_length=4000)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    user_id: Literal["user"] = "user"
+
+    @field_validator("text")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Question must not be blank")
+        return value.strip()
 
 
 class ChatResponse(BaseModel):
@@ -33,6 +79,7 @@ class ChatResponse(BaseModel):
 
 
 class ChatHistoryItem(BaseModel):
+    id: int
     user_message: str
     bot_response: str
     timestamp: datetime
@@ -44,158 +91,113 @@ class DocumentInfo(BaseModel):
     filename: str
 
 
-class HealthResponse(BaseModel):
-    status: str
-    timestamp: datetime
-    service: str
-    history_count: int
-    vector_db_status: str
+@app.get("/live")
+def liveness() -> dict[str, str]:
+    return {"status": "alive"}
 
 
-@app.on_event("startup")
-async def startup_event() -> None:
-    """
-    Инициализация при запуске приложения
-    """
-    try:
-        logger.info("Starting application initialization...")
-        # Инициализируем базу данных
-        init_db()
-        logger.info("Database initialized successfully")
-        # Инициализируем векторную базу
-        initialize_vector_db()
-        logger.info("Application initialization completed successfully")
-    except Exception as e:
-        logger.error(f"Failed to initialize application: {e}")
-        raise
-
-
-@app.get("/", response_model=dict[str, str])
-async def root() -> dict[str, str]:
-    return {"message": "Чат с документом API работает!"}
-
-
-@app.post("/chat", response_model=ChatResponse)
-async def chat_with_document(
-    message: Message, db: Session = Depends(get_db)
-) -> ChatResponse:
-    """
-    Обработать сообщение пользователя с использованием RAG
-
-    Использует векторную базу для поиска релевантной информации
-    и формирует ответ на основе найденных документов
-    """
-    try:
-        logger.info(f"[{message.timestamp}] {message.user_id}: {message.text}")
-
-        # Получаем векторную базу
-        vector_db = get_vector_db()
-        if vector_db is None:
-            raise HTTPException(
-                status_code=500, detail="Vector database not initialized"
-            )
-
-        # Используем новую логику обработки вопросов
-        response_text = process_question(message.text, vector_db)
-
-        # Создаем ответ
-        response = ChatResponse(
-            text=response_text,
-            timestamp=message.timestamp,
-            user_id=message.user_id,
-            source="document",
-        )
-
-        # Сохраняем в базу данных
-        db_message = DBMessage(
-            user_message=message.text,
-            bot_response=response_text,
-            timestamp=message.timestamp,
-            user_id=message.user_id,
-        )
-        db.add(db_message)
-        db.commit()
-
-        return response
-
-    except Exception as e:
-        logger.error(f"Error processing message: {e}")
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_token)])
+def chat_with_document(message: Message, db: Session = Depends(get_db)) -> ChatResponse:
+    # Sync handlers run in Starlette's thread pool; SQL and RAG do not block the event loop.
+    vector_db = get_vector_db()
+    if vector_db is None:
+        raise HTTPException(status_code=503, detail="Document index is not ready")
+    if not rag_slot.acquire(blocking=False):
         raise HTTPException(
-            status_code=500, detail=f"Ошибка при обработке сообщения: {str(e)}"
+            status_code=429, detail="Another answer is being generated; please retry"
         )
-
-
-@app.get("/history", response_model=list[ChatHistoryItem])
-async def get_chat_history(db: Session = Depends(get_db)) -> list[ChatHistoryItem]:
-    """
-    Получить историю чата из базы данных
-    """
-    db_messages = db.query(DBMessage).order_by(DBMessage.timestamp.asc()).all()
-
-    history_items = []
-    for db_msg in db_messages:
-        history_item = ChatHistoryItem(
-            user_message=str(db_msg.user_message),
-            bot_response=str(db_msg.bot_response),
-            timestamp=db_msg.timestamp,
-            user_id=str(db_msg.user_id),
+    try:
+        answer = process_question(message.text, vector_db)
+    except Exception:
+        logger.exception("Document answer generation failed")
+        raise HTTPException(
+            status_code=502, detail="Answer generation failed; please retry"
+        ) from None
+    finally:
+        rag_slot.release()
+    now = datetime.now(timezone.utc)
+    try:
+        db.add(
+            DBMessage(
+                user_message=message.text,
+                bot_response=answer,
+                timestamp=now,
+                user_id="user",
+            )
         )
-        history_items.append(history_item)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Could not persist chat exchange")
+        raise HTTPException(
+            status_code=503, detail="Could not save the conversation"
+        ) from None
+    return ChatResponse(text=answer, timestamp=now, user_id="user")
 
-    return history_items
+
+@app.get(
+    "/history",
+    response_model=list[ChatHistoryItem],
+    dependencies=[Depends(require_token)],
+)
+def get_chat_history(
+    limit: int = Query(50, ge=1, le=200),
+    before_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_db),
+) -> list[ChatHistoryItem]:
+    """Return the latest exchanges in display order; before_id is an exclusive cursor."""
+    query = db.query(DBMessage)
+    if before_id is not None:
+        query = query.filter(DBMessage.id < before_id)
+    rows = query.order_by(DBMessage.id.desc()).limit(limit).all()
+    return [
+        ChatHistoryItem(
+            id=row.id,
+            user_message=row.user_message,
+            bot_response=row.bot_response,
+            timestamp=row.timestamp,
+            user_id=row.user_id,
+        )
+        for row in reversed(rows)
+    ]
 
 
-@app.delete("/history", response_model=dict[str, str])
-async def clear_chat_history(db: Session = Depends(get_db)) -> dict[str, str]:
-    """
-    Очистить историю чата из базы данных
-    """
-    db.query(DBMessage).delete()
-    db.commit()
+@app.delete("/history", dependencies=[Depends(require_token)])
+def clear_chat_history(db: Session = Depends(get_db)) -> dict[str, str]:
+    try:
+        db.query(DBMessage).delete()
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=503, detail="Could not clear the conversation"
+        ) from None
     return {"message": "История чата очищена"}
 
 
-@app.get("/document-info", response_model=DocumentInfo)
-async def get_document_info() -> DocumentInfo:
-    """
-    Получить информацию о загруженном документе
-    """
+@app.get(
+    "/document-info", response_model=DocumentInfo, dependencies=[Depends(require_token)]
+)
+def get_document_info() -> DocumentInfo:
+    info = get_pdf_info(get_document_path())
+    if "filename" not in info:
+        raise HTTPException(status_code=503, detail="Document is unavailable")
+    return DocumentInfo(name=info["name"], filename=info["filename"])
+
+
+@app.get("/health")
+def health_check(db: Session = Depends(get_db)) -> dict[str, str]:
+    """Readiness checks local SQL connectivity and the initialized index, not provider availability."""
     try:
-        # Путь к PDF документу
-        pdf_path = get_document_path()
-
-        # Получаем реальную информацию о PDF
-        pdf_info = get_pdf_info(pdf_path)
-
-        # Возвращаем только нужные поля
-        return DocumentInfo(
-            name=pdf_info.get("name", "Unknown Document"),
-            filename=pdf_info.get("filename", "unknown.pdf"),
-        )
-    except Exception as e:
-        logger.error(f"Failed to get document info: {e}")
-        return DocumentInfo(name="Unknown Document", filename="unknown.pdf")
-
-
-@app.get("/health", response_model=HealthResponse)
-async def health_check(db: Session = Depends(get_db)) -> HealthResponse:
-    vector_db_status = (
-        "initialized" if get_vector_db() is not None else "not_initialized"
-    )
-    history_count = db.query(DBMessage).count()
-    logger.info(
-        f"Health check: vector_db_status={vector_db_status}, history_count={history_count}"
-    )
-    return HealthResponse(
-        status="healthy",
-        timestamp=datetime.now(),
-        service="document-chat",
-        history_count=history_count,
-        vector_db_status=vector_db_status,
-    )
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Database is unavailable") from None
+    if get_vector_db() is None:
+        raise HTTPException(status_code=503, detail="Document index is not ready")
+    return {"status": "ready", "vector_db_status": "initialized"}
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

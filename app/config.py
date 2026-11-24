@@ -2,9 +2,11 @@
 
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL
 
 # Настраиваем логгер для конфигурации
 logger = logging.getLogger(__name__)
@@ -22,6 +24,11 @@ except FileNotFoundError:
 class Config:
     """Основной класс конфигурации."""
 
+    API_TOKEN = os.getenv("API_TOKEN", "")
+    VECTOR_DB_PATH = os.getenv(
+        "VECTOR_DB_PATH", str(Path(__file__).resolve().parent.parent / "vector_db")
+    )
+
     # Пути к документам (читаем из переменных окружения)
     DOCUMENT_FILENAME = os.getenv("DOCUMENT_FILENAME", "hipaa-combined.pdf")
 
@@ -29,7 +36,7 @@ class Config:
     POSTGRES_DB = os.getenv("POSTGRES_DB", "chatdb")
     POSTGRES_USER = os.getenv("POSTGRES_USER", "chatuser")
     POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "chatpass")
-    POSTGRES_HOST = os.getenv("POSTGRES_HOST", "postgres")
+    POSTGRES_HOST = os.getenv("POSTGRES_HOST", "127.0.0.1")
     POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
 
     # Настройки RAG
@@ -49,7 +56,14 @@ class Config:
     @property
     def database_url(self) -> str:
         """Получить URL для подключения к базе данных."""
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        return URL.create(
+            "postgresql+psycopg2",
+            username=self.POSTGRES_USER,
+            password=self.POSTGRES_PASSWORD,
+            host=self.POSTGRES_HOST,
+            port=self.POSTGRES_PORT,
+            database=self.POSTGRES_DB,
+        ).render_as_string(hide_password=False)
 
     @classmethod
     def get_document_path(cls, base_path: Optional[str] = None) -> str:
@@ -63,13 +77,7 @@ class Config:
             Полный путь к PDF документу
         """
         if base_path is None:
-            # Определяем базовый путь автоматически
-            if cls._is_running_in_docker():
-                # В Docker контейнере
-                base_path = "/app"
-            else:
-                # В локальной среде
-                base_path = os.path.dirname(os.path.dirname(__file__))
+            base_path = str(Path(__file__).resolve().parent.parent)
 
         # Формируем полный путь
         document_path = os.path.join(
@@ -77,16 +85,6 @@ class Config:
         )
 
         return document_path
-
-    @staticmethod
-    def _is_running_in_docker() -> bool:
-        """
-        Проверить, запущено ли приложение в Docker контейнере.
-
-        Returns:
-            True, если запущено в Docker
-        """
-        return os.path.exists("/.dockerenv") or os.path.exists("/proc/1/cgroup")
 
 
 # Создаем глобальный экземпляр конфигурации

@@ -1,431 +1,45 @@
-# 📄 Чат с документом (RAG Chat)
+# Raft Chat
 
-Полнофункциональное веб-приложение для чата с документами на основе RAG (Retrieval Augmented Generation), построенное на FastAPI и Gradio, упакованное в Docker Compose с PostgreSQL и векторной базой данных.
+Демонстрационный RAG-чат по приложенному PDF HIPAA (редакция 2013 года), выполненный как тестовое задание для компании Raft. FastAPI отвечает за API, Gradio — за интерфейс, PostgreSQL хранит историю, Chroma — векторный индекс, Ollama создаёт embeddings, OpenAI генерирует ответы. Документ исторический; ответы необходимо сверять с первоисточником.
 
-## 🏗️ Архитектура
+Приложение рассчитано на одного пользователя и локальный запуск. Общая история защищена токеном API; интерфейс доступен всем, кто имеет доступ к локальному компьютеру. Публичный доступ, многопользовательские аккаунты и production-развёртывание не предусмотрены.
 
-Приложение состоит из шести основных компонентов:
+## Запуск через Docker Compose
 
-### 🌐 Nginx (Reverse Proxy)
-- **Порт**: 80
-- **Функции**:
-  - Единая точка входа для всех запросов
-  - Маршрутизация API запросов на backend
-  - Маршрутизация веб-запросов на frontend
-  - Gzip сжатие и оптимизация
+Нужны Docker с Compose, запущенный Ollama и ключ OpenAI. Первый запуск создаёт индекс и может занять несколько минут.
 
-### 🔧 Backend (FastAPI)
-- **Внутренний порт**: 8000
-- **Функции**:
-  - Обработка сообщений пользователя
-  - RAG система для работы с документами
-  - API для получения и очистки истории
-  - Интеграция с векторной базой данных
-  - Логирование и мониторинг
-
-### 🗄️ PostgreSQL
-- **Порт**: 5432
-- **Функции**:
-  - Персистентное хранение истории чата
-  - Таблица messages для сообщений
-  - Поддержка множественных пользователей
-
-### 🔍 Vector Database (ChromaDB)
-- **Функции**:
-  - Хранение эмбеддингов документов
-  - Семантический поиск по документам
-  - Персистентное хранение на диске
-  - Интеграция с Ollama для эмбеддингов
-
-### 🎨 Frontend (Gradio)
-- **Внутренний порт**: 7860
-- **Функции**:
-  - Веб-интерфейс для чата
-  - Отправка сообщений на бэкенд
-  - Отображение истории чата
-  - Кнопка очистки истории
-  - Профессиональное логирование
-
-### 🌍 Cloudflared (Public Access)
-- **Функции**:
-  - Публичный HTTPS доступ без настройки домена
-  - Автоматическое получение публичного URL
-  - Безопасный туннель к локальному приложению
-
-## 🚀 Быстрый старт
-
-### Предварительные требования
-- Docker
-- Docker Compose
-- Ollama (для эмбеддингов)
-- OpenAI API ключ (для RAG)
-
-### Установка и запуск
-
-#### Вариант 1: Docker (рекомендуется для production)
-
-1. **Клонируйте репозиторий:**
-   ```bash
-   git clone <repository-url>
-   cd Raft
-   ```
-
-2. **Настройте переменные окружения:**
-   ```bash
-   # Создайте файл .env в корне проекта
-   cp .env_example .env
-   
-   # Отредактируйте .env файл, указав ваши значения:
-   # - OPENAI_API_KEY - ваш API ключ OpenAI
-   # - Другие настройки можно оставить по умолчанию
-   ```
-
-3. **Запустите Ollama (если не запущен):**
-   ```bash
-   # Установите Ollama если нужно
-   # https://ollama.ai/
-   
-   # Скачайте модель для эмбеддингов
-   ollama pull mxbai-embed-large
-   ```
-
-4. **Запустите приложение:**
-   ```bash
-   docker-compose up --build
-   ```
-
-5. **Откройте браузер:**
-   - **Основное приложение**: http://localhost
-   - **API endpoints**: http://localhost/api/
-   - **Health check**: http://localhost/health
-   - **PostgreSQL**: localhost:5432 (для DBeaver)
-
-#### Вариант 2: Локальная разработка с uv
-
-1. **Установите uv:**
-   ```bash
-   # macOS
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   
-   # Или через pip
-   pip install uv
-   ```
-
-2. **Клонируйте репозиторий:**
-   ```bash
-   git clone <repository-url>
-   cd Raft
-   ```
-
-3. **Создайте виртуальное окружение и установите зависимости:**
-   ```bash
-   # Создание виртуального окружения с Python 3.11
-   uv venv --python 3.11
-   
-   # Активация окружения
-   source .venv/bin/activate  # macOS/Linux
-   # или
-   .venv\Scripts\activate     # Windows
-   
-   # Установка зависимостей
-   uv pip install -e ".[dev]"
-   ```
-
-4. **Настройте переменные окружения:**
-   ```bash
-   cp .env_example .env
-   # Отредактируйте .env файл
-   ```
-
-5. **Запустите Ollama:**
-   ```bash
-   ollama pull mxbai-embed-large
-   ```
-
-6. **Запустите приложение:**
-   ```bash
-   # Backend
-   uv run python -m app.main
-   
-   # Frontend (в другом терминале)
-   uv run python frontend/gradio_app.py
-   ```
-
-7. **Откройте браузер:**
-   - **Frontend**: http://localhost:7860
-   - **Backend API**: http://localhost:8000
-   - **Health check**: http://localhost:8000/health
-
-> **Примечание**: Все сервисы теперь доступны через единый порт 80 через Nginx reverse proxy.
-
-## 📋 API Endpoints
-
-### Backend API (http://localhost/api/)
-
-- `GET /` - Проверка работоспособности API
-- `POST /chat` - Отправка сообщения в чат
-- `GET /history` - Получение истории чата
-- `DELETE /history` - Очистка истории чата
-- `GET /document-info` - Получение информации о загруженном документе
-- `GET /health` - Проверка состояния сервиса
-
-### Примеры запросов
-
-#### Отправка сообщения
 ```bash
-curl -X POST "http://localhost/api/chat" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "text": "Что такое HIPAA?",
-    "timestamp": "2025-08-04T16:00:00",
-    "user_id": "user"
-  }'
+cp .env_example .env
+openssl rand -hex 32  # вставьте результат в API_TOKEN
+openssl rand -hex 32  # вставьте другой результат в POSTGRES_PASSWORD
+ollama pull mxbai-embed-large
+docker compose up --build
 ```
 
-#### Получение истории
+Укажите также `OPENAI_API_KEY` в `.env`. Откройте http://localhost:8080. На Linux Ollama должен принимать подключения из Docker; адрес задаётся `OLLAMA_EMBEDDING_BASE_URL`. Индекс и история сохраняются в Docker volumes. `docker compose down` останавливает сервисы, сохраняя данные.
+
+Проверка готовности: `curl http://localhost:8080/health`. API использует `Authorization: Bearer <API_TOKEN>` для чата и истории. Для запросов из терминала экспортируйте токен в переменную окружения, не помещая его в историю команд:
+
 ```bash
-curl "http://localhost/api/history"
+curl http://localhost:8080/api/chat -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"text":"What is HIPAA?"}'
 ```
 
-#### Очистка истории
-```bash
-curl -X DELETE "http://localhost/api/history"
-```
+`GET /api/history?limit=50` возвращает последние сообщения; `before_id` позволяет получить предыдущую страницу. `DELETE /api/history` удаляет всю общую историю. `GET /api/document-info` возвращает сведения о PDF. `/live` проверяет жив ли процесс, `/health` — доступность PostgreSQL и наличие инициализированного индекса, но не доступность внешних провайдеров.
 
-#### Получение информации о документе
-```bash
-curl "http://localhost/api/document-info"
-```
+## Проверки
 
-#### Проверка состояния
-```bash
-curl "http://localhost/api/health"
-```
+Для разработки нужен Python 3.11 и uv:
 
-## 🧪 Тестирование
-
-### Проверка типов
 ```bash
-./check_types.sh
-```
-
-### Проверка стиля кода (ruff)
-```bash
-./check_ruff.sh
-```
-
-### Комплексная проверка качества
-```bash
+uv sync --frozen --extra dev
 ./check_all.sh
 ```
 
-### Тестирование API
-```bash
-# Проверка работоспособности
-curl http://localhost/api/health
+Скрипт запускает Ruff, mypy и pytest. Тесты API используют SQLite и заглушку LLM; для настоящего ответа необходимы PostgreSQL, Ollama и OpenAI. CI дополнительно собирает Docker-образы.
 
-# Тестирование чата
-curl -X POST "http://localhost/api/chat" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Тест", "timestamp": "2025-08-04T16:00:00", "user_id": "user"}'
+## Устройство и ограничения
 
-# Получение информации о документе
-curl http://localhost/api/document-info
-```
+Парсер специализирован под структуру приложенного PDF: он исключает оглавления и сохраняет для каждого чанка секцию и страницу. Индекс зависит от содержимого PDF, модели и настроек разбиения; при изменении создаётся новый. Старые индексы остаются в volume. MultiQueryRetriever получает несколько вариантов вопроса, затем генератор отвечает по ограниченному контексту. История отображается, но предыдущие реплики не передаются модели.
 
-## 📁 Структура проекта
-
-```
-Raft/
-├── app/
-│   ├── main.py              # FastAPI backend
-│   ├── database.py          # PostgreSQL модели и сессии
-│   ├── vector_store.py      # ChromaDB и обработка PDF
-│   ├── process_question.py  # RAG логика
-│   ├── callbacks.py         # LangChain колбэки
-│   └── resources/
-│       └── hipaa-combined.pdf  # Документ для RAG
-├── frontend/
-│   └── gradio_app.py        # Gradio frontend
-├── docker-compose.yml       # Docker Compose конфигурация
-├── Dockerfile.backend       # Dockerfile для backend
-├── Dockerfile.frontend      # Dockerfile для frontend
-├── Dockerfile.nginx         # Dockerfile для Nginx
-├── nginx.conf               # Конфигурация Nginx
-├── pyproject.toml           # Python зависимости и настройки
-├── mypy.ini                 # Конфигурация проверки типов
-├── check_types.sh           # Скрипт проверки типов
-├── check_ruff.sh            # Скрипт проверки стиля кода
-├── check_all.sh             # Комплексный скрипт проверок
-├── get_tunnel_url.sh        # Получение публичного URL
-├── .env                     # Переменные окружения
-├── README.md                # Документация
-├── USAGE.md                 # Инструкции по использованию
-├── TYPE_CHECKING.md         # Документация по типам
-└── .dockerignore            # Исключения для Docker
-```
-
-## 🔧 Конфигурация
-
-### Переменные окружения
-
-#### Основные настройки
-- `OPENAI_API_KEY` - Ключ API OpenAI для RAG
-- `DOCUMENT_FILENAME` - Имя PDF файла документа (по умолчанию: hipaa-combined.pdf)
-
-#### База данных PostgreSQL
-- `POSTGRES_DB` - Имя базы данных (по умолчанию: chatdb)
-- `POSTGRES_USER` - Пользователь базы данных (по умолчанию: chatuser)
-- `POSTGRES_PASSWORD` - Пароль базы данных (по умолчанию: chatpass)
-- `POSTGRES_HOST` - Хост базы данных (по умолчанию: postgres)
-- `POSTGRES_PORT` - Порт базы данных (по умолчанию: 5432)
-
-#### RAG настройки
-- `EMBEDDING_MODEL` - Модель для эмбеддингов (по умолчанию: mxbai-embed-large)
-- `OLLAMA_EMBEDDING_BASE_URL` - URL Ollama сервера для эмбеддингов (по умолчанию: http://host.docker.internal:11434)
-- `CHUNK_SIZE` - Размер чанков для разбивки документа (по умолчанию: 1200)
-- `CHUNK_OVERLAP` - Перекрытие между чанками (по умолчанию: 200)
-- `SEARCH_K` - Количество документов для поиска (по умолчанию: 7)
-
-#### LLM настройки
-- `LLM_MODEL` - Модель для генерации ответов (по умолчанию: gpt-4.1)
-- `LLM_TEMPERATURE` - Температура для LLM (0.0 = детерминированный, 1.0 = креативный, по умолчанию: 0.0)
-
-#### Сетевые настройки
-- `API_BASE_URL` - URL бэкенда (по умолчанию: http://nginx/api)
-- `FRONTEND_PORT` - Порт frontend (по умолчанию: 7860)
-- `BACKEND_PORT` - Порт backend (по умолчанию: 8000)
-- `NGINX_PORT` - Порт nginx (по умолчанию: 80)
-
-
-
-### Порты
-- Nginx: 80 (основной)
-- PostgreSQL: 5432 (для DBeaver)
-- Backend: 8000 (внутренний)
-- Frontend: 7860 (внутренний)
-
-## 📝 Особенности
-
-### RAG система
-- **Векторная база**: ChromaDB с персистентным хранением
-- **Эмбеддинги**: Ollama mxbai-embed-large модель (настраивается)
-- **LLM**: OpenAI GPT-4 для генерации ответов (модель и температура настраиваются)
-- **Документ**: HIPAA PDF для демонстрации (имя файла настраивается)
-- **Поиск**: MultiQueryRetriever с переформулировкой вопросов
-- **Чанкинг**: Настраиваемый размер чанков и перекрытие
-- **Поиск**: Настраиваемое количество документов для поиска (SEARCH_K)
-- **Логирование**: Детальные колбэки для отладки
-- **Информация о документе**: API endpoint для получения метаданных документа
-
-### История сообщений
-- История чата хранится в PostgreSQL
-- Сообщения сохраняются между перезапусками
-- Поддержка очистки истории через API и UI
-- Автоматическая загрузка истории при открытии интерфейса
-
-### Интерфейс
-- Современный UI с использованием Gradio
-- Поле ввода внизу интерфейса
-- Кнопка отправки и очистки
-- Отображение времени сообщений
-- Адаптивный дизайн
-
-### Безопасность
-- Валидация входных данных через Pydantic
-- Обработка ошибок на всех уровнях
-- Типизация кода (type annotations)
-- Проверка типов с помощью mypy
-- Логирование всех операций
-
-## 🔮 Планы развития
-
-### RAG система
-- [x] Интеграция с векторными базами данных (ChromaDB)
-- [x] Система эмбеддингов (Ollama)
-- [x] Поиск по документам (MultiQueryRetriever)
-- [x] Генерация ответов на основе контекста (OpenAI)
-- [ ] Поддержка множественных документов
-- [ ] Загрузка документов через UI
-
-### Улучшения
-- [x] Персистентное хранение истории (PostgreSQL)
-- [x] Публичный доступ (Cloudflared)
-- [x] Проверка типов (mypy)
-- [x] Профессиональное логирование
-- [ ] Аутентификация пользователей
-- [ ] Экспорт истории чата
-- [ ] Мониторинг и метрики
-
-## 🐛 Устранение неполадок
-
-### Проблемы с Docker
-```bash
-# Остановить и удалить контейнеры
-docker-compose down
-
-# Очистить кэш Docker
-docker system prune -a
-
-# Пересобрать образы
-docker-compose build --no-cache
-```
-
-### Проблемы с портами
-Если порты заняты, измените их в `docker-compose.yml`:
-```yaml
-ports:
-  - "8080:80"    # Nginx
-  - "5433:5432"  # PostgreSQL
-```
-
-### Проблемы с RAG
-```bash
-# Проверьте, что Ollama запущен
-ollama list
-
-# Проверьте OpenAI API ключ
-curl -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models
-
-# Проверьте логи
-docker-compose logs backend
-```
-
-## 📄 Лицензия
-
-MIT License
-
-## 🤝 Вклад в проект
-
-1. Форкните репозиторий
-2. Создайте ветку для новой функции
-3. Внесите изменения
-4. Создайте Pull Request
-
-## 🗄️ Подключение к базе данных
-
-### DBeaver
-1. Создайте новое подключение PostgreSQL
-2. **Host**: localhost
-3. **Port**: 5432
-4. **Database**: chatdb
-5. **Username**: chatuser
-6. **Password**: chatpass
-
-### Прямое подключение
-```bash
-# Через Docker
-docker exec -it chat-postgres psql -U chatuser -d chatdb
-
-# Через psql (если установлен)
-psql -h localhost -p 5432 -U chatuser -d chatdb
-```
-
-## 📚 Дополнительная документация
-
-- [USAGE.md](USAGE.md) - Подробные инструкции по использованию
-- [TYPE_CHECKING.md](TYPE_CHECKING.md) - Документация по проверке типов
-
-## 📞 Поддержка
-
-Если у вас есть вопросы или проблемы, создайте Issue в репозитории. 
+Цитаты формирует LLM, автоматическая проверка их достоверности и оценочный набор RAG пока отсутствуют. Нет гарантий корректности ответов, защиты от всех prompt-инъекций, разграничения пользователей или распределённого ограничения запросов. Это прототип, а не медицинский или юридический инструмент.
