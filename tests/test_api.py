@@ -1,4 +1,4 @@
-"""HTTP tests use real SQLAlchemy/SQLite; LLM and startup indexing are replaced."""
+"""HTTP tests use real SQLAlchemy on SQLite; the RAG pipeline and startup are replaced."""
 
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,12 +14,25 @@ from sqlalchemy.pool import StaticPool
 
 import app.main as api
 from app.database import Base, get_db
+from app.settings import get_settings
+from tests.conftest import TOKEN
 
-TOKEN = "test-token-" * 4
+
+class FakeRag:
+    def __init__(self) -> None:
+        self.answer_fn = lambda question: "Answer [§164.512, p.88]"
+
+    def answer(self, question: str) -> str:
+        return self.answer_fn(question)
 
 
 @pytest.fixture
-def client(monkeypatch):
+def rag():
+    return FakeRag()
+
+
+@pytest.fixture
+def client(settings, rag):
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -31,35 +44,35 @@ def client(monkeypatch):
             yield session
 
     @asynccontextmanager
-    async def lifespan(app):
+    async def lifespan(application):
+        application.state.rag = rag
         yield
+        application.state.rag = None
 
-    monkeypatch.setattr(api.config, "API_TOKEN", TOKEN)
-    monkeypatch.setattr(api, "get_vector_db", lambda: object())
-    monkeypatch.setattr(
-        api, "process_question", lambda question, store: "Answer [§164.512, p.88]"
-    )
-    monkeypatch.setattr(api.app.router, "lifespan_context", lifespan)
+    original = api.app.router.lifespan_context
+    api.app.router.lifespan_context = lifespan
     api.app.dependency_overrides[get_db] = database
+    api.app.dependency_overrides[get_settings] = lambda: settings
     with TestClient(api.app) as test_client:
         test_client.headers["Authorization"] = f"Bearer {TOKEN}"
         yield test_client
     api.app.dependency_overrides.clear()
+    api.app.router.lifespan_context = original
     engine.dispose()
 
 
 @pytest.mark.parametrize(
-    "method,path",
-    [
-        ("get", "/history"),
-        ("delete", "/history"),
-        ("post", "/chat"),
-        ("get", "/document-info"),
-    ],
+    ("method", "path"),
+    [("get", "/history"), ("delete", "/history"), ("post", "/chat"), ("get", "/document-info")],
 )
 def test_requires_token(client, method, path):
     client.headers.clear()
     assert getattr(client, method)(path).status_code == 401
+
+
+def test_wrong_token_is_rejected(client):
+    client.headers["Authorization"] = "Bearer " + "x" * 44
+    assert client.get("/history").status_code == 401
 
 
 @pytest.mark.parametrize("text", ["", "   ", "x" * 4001])
@@ -68,10 +81,17 @@ def test_rejects_invalid_question(client, text):
 
 
 def test_single_user_contract(client):
-    assert (
-        client.post("/chat", json={"text": "hello", "user_id": "bob"}).status_code
-        == 422
-    )
+    assert client.post("/chat", json={"text": "hello", "user_id": "bob"}).status_code == 422
+
+
+def test_question_is_stripped_and_answer_saved(client, rag):
+    seen = []
+    rag.answer_fn = lambda question: seen.append(question) or "answer"
+    response = client.post("/chat", json={"text": "  what is PHI?  "})
+    assert response.status_code == 200
+    assert response.json()["text"] == "answer"
+    assert seen == ["what is PHI?"]
+    assert client.get("/history").json()[0]["user_message"] == "what is PHI?"
 
 
 def test_chat_history_cursor_and_clear(client):
@@ -85,11 +105,11 @@ def test_chat_history_cursor_and_clear(client):
     assert client.get("/history").json() == []
 
 
-def test_provider_error_is_sanitized_and_not_saved(client, monkeypatch):
-    def fail(*args):
+def test_provider_error_is_sanitized_and_not_saved(client, rag):
+    def fail(question):
         raise RuntimeError("secret-provider-detail")
 
-    monkeypatch.setattr(api, "process_question", fail)
+    rag.answer_fn = fail
     response = client.post("/chat", json={"text": "hello"})
     assert response.status_code == 502
     assert "secret-provider-detail" not in response.text
@@ -117,23 +137,29 @@ def test_database_failure_rolls_back(client):
     assert "secret-database-detail" not in response.text
 
 
-def test_readiness_and_liveness(client, monkeypatch):
+def test_readiness_and_liveness(client):
     assert client.get("/health").status_code == 200
-    monkeypatch.setattr(api, "get_vector_db", lambda: None)
+    api.app.state.rag = None
     assert client.get("/health").status_code == 503
     assert client.get("/live").status_code == 200
     assert client.post("/chat", json={"text": "hello"}).status_code == 503
 
 
-def test_slow_rag_keeps_liveness_available_and_rejects_second_chat(client, monkeypatch):
+def test_document_info(client):
+    response = client.get("/document-info")
+    assert response.status_code == 200
+    assert response.json()["filename"] == "hipaa-combined.pdf"
+
+
+def test_slow_rag_keeps_liveness_available_and_rejects_second_chat(client, rag):
     entered, release = Event(), Event()
 
-    def slow(*args):
+    def slow(question):
         entered.set()
         assert release.wait(5)
         return "answer"
 
-    monkeypatch.setattr(api, "process_question", slow)
+    rag.answer_fn = slow
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(client.post, "/chat", json={"text": "hello"})
         try:
