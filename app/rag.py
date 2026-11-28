@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_CHARS = 24_000
 MAX_ANSWER_TOKENS = 1200
 NO_ANSWER = "I don't know."
+# Damping constant of reciprocal rank fusion; 60 is the value from the original paper.
+RRF_K = 60
 
 
 class SearchableStore(Protocol):
@@ -61,13 +63,23 @@ class RagPipeline:
         return answer
 
     def retrieve(self, question: str) -> list[Document]:
+        """Hits of the question and its rewrites, merged by reciprocal rank fusion.
+
+        A chunk scores ``1 / (RRF_K + rank)`` for every query that finds it, so
+        passages found by several phrasings rise above a single query's tail.
+        Ties keep first-seen order, which favours the original question.
+        """
         rewrites = self._rewrite.invoke({"question": question}).splitlines()
         queries = [question, *(line.strip() for line in rewrites if line.strip())]
-        unique: dict[str, Document] = {}
+        documents: dict[str, Document] = {}
+        scores: dict[str, float] = {}
         for query in queries:
-            for document in self.store.similarity_search(query, k=self.search_k):
-                unique.setdefault(document.metadata["chunk_id"], document)
-        return list(unique.values())
+            for rank, document in enumerate(self.store.similarity_search(query, k=self.search_k)):
+                chunk_id = document.metadata["chunk_id"]
+                documents.setdefault(chunk_id, document)
+                scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (RRF_K + rank)
+        ranked = sorted(documents, key=lambda chunk_id: -scores[chunk_id])
+        return [documents[chunk_id] for chunk_id in ranked]
 
     def build_context(self, documents: list[Document]) -> str:
         """Cited passages, at most ``search_k`` of them and within the character budget."""
