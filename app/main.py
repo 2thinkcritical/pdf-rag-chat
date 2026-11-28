@@ -33,7 +33,11 @@ DbSession = Annotated[Session, Depends(get_db)]
 
 
 def build_rag(settings: Settings) -> RagPipeline:
-    embeddings = OllamaEmbeddings(settings.embedding_model, settings.ollama_embedding_base_url)
+    embeddings = OllamaEmbeddings(
+        settings.embedding_model,
+        settings.ollama_embedding_base_url,
+        settings.embedding_query_prefix,
+    )
     llm = ChatOpenAI(
         model=settings.llm_model,
         temperature=settings.llm_temperature,

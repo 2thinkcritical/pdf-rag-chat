@@ -14,23 +14,31 @@ class Response:
         return self.payload
 
 
-def test_prefixes_and_timeouts(monkeypatch):
+def test_batched_requests_prefix_only_queries(monkeypatch):
     calls = []
 
     def post(url, json, timeout):
         calls.append((url, json, timeout))
-        return Response({"embedding": [1, 2.5]})
+        return Response({"embeddings": [[1, 2.5]] * len(json["input"])})
 
     monkeypatch.setattr(embeddings.requests, "post", post)
-    client = embeddings.OllamaEmbeddings("model", "http://ollama:11434/")
-    assert client.embed_documents(["passage text"]) == [[1.0, 2.5]]
+    client = embeddings.OllamaEmbeddings("model", "http://ollama:11434/", query_prefix="Q: ")
+    assert client.embed_documents(["one", "two"]) == [[1.0, 2.5], [1.0, 2.5]]
     assert client.embed_query("question") == [1.0, 2.5]
-    assert [call[1]["prompt"] for call in calls] == ["passage: passage text", "query: question"]
-    assert calls[0][0] == "http://ollama:11434/api/embeddings"
-    assert calls[0][2] == (5, 30)
+    assert client.embed_documents([]) == []
+    assert [call[1]["input"] for call in calls] == [["one", "two"], ["Q: question"]]
+    assert calls[0][0] == "http://ollama:11434/api/embed"
+    assert calls[0][2] == embeddings.TIMEOUT
 
 
-@pytest.mark.parametrize("payload", [{}, {"embedding": []}, {"embedding": "nope"}])
+def test_default_query_prefix_suits_mxbai():
+    client = embeddings.OllamaEmbeddings("mxbai-embed-large", "http://ollama")
+    assert client.query_prefix.startswith("Represent this sentence")
+
+
+@pytest.mark.parametrize(
+    "payload", [{}, {"embeddings": []}, {"embeddings": [[]]}, {"embeddings": "nope"}]
+)
 def test_invalid_embedding_is_an_error(monkeypatch, payload):
     monkeypatch.setattr(embeddings.requests, "post", lambda *a, **k: Response(payload))
     with pytest.raises(ValueError, match="invalid embedding"):

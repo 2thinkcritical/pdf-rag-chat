@@ -43,7 +43,7 @@ curl http://localhost:8080/api/chat -H "Authorization: Bearer $API_TOKEN" \
 ## How it works
 
 ```text
-question ─► rewrite ×3 (LLM) ─► vector search per query ─► dedupe by chunk ─► top-k within budget
+question ─► rewrite ×3 (LLM) ─► vector search per query ─► reciprocal rank fusion ─► top-k within budget
                                                                                     │
             answer with quotes and [§section, p.page] ◄── grounded prompt (LLM) ◄──┘
 ```
@@ -53,7 +53,7 @@ question ─► rewrite ×3 (LLM) ─► vector search per query ─► dedupe b
 | `app/settings.py` | Typed settings from the environment, validated at startup |
 | `app/pdf_chunks.py` | Layout-specific parser: skips tables of contents and keeps part, subpart, section and page for every chunk |
 | `app/vector_store.py` | Persistent Chroma index keyed by a fingerprint of the PDF and indexing settings; a completion marker prevents serving a partial build |
-| `app/embeddings.py` | Ollama embedding client with explicit timeouts |
+| `app/embeddings.py` | Batched Ollama embedding client; adds the model's query instruction to questions only |
 | `app/rag.py` | Multi-query retrieval, context budget and the answer chain |
 | `app/main.py` | HTTP API, token check, single-flight answer generation, history |
 | `app/database.py` | History table and a lazily created engine |
