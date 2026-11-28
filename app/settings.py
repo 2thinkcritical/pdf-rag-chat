@@ -8,6 +8,8 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
+from app.embeddings import DEFAULT_QUERY_PREFIX
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MIN_TOKEN_LENGTH = 32
 
@@ -28,6 +30,8 @@ class Settings(BaseSettings):
 
     embedding_model: str = "mxbai-embed-large"
     ollama_embedding_base_url: str = "http://host.docker.internal:11434"
+    # Instruction prepended to questions only; the default suits mxbai-embed-large.
+    embedding_query_prefix: str = DEFAULT_QUERY_PREFIX
     chunk_size: int = Field(default=1200, gt=0, le=12000)
     chunk_overlap: int = Field(default=200, ge=0)
     search_k: int = Field(default=7, ge=1, le=20)

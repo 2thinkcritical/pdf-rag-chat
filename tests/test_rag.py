@@ -25,13 +25,31 @@ def pipeline(store, responses, settings):
     return RagPipeline(store, FakeListChatModel(responses=responses), settings)
 
 
-def test_original_question_and_rewrites_are_searched_and_deduplicated(settings):
+def ids(documents: list[Document]) -> list[str]:
+    return [d.metadata["chunk_id"] for d in documents]
+
+
+def test_original_question_and_rewrites_are_searched_and_fused(settings):
     store = Store({"q": [chunk("a"), chunk("b")], "r1": [chunk("b"), chunk("c")]})
     rag = pipeline(store, ["r1\n\n r2 \n"], settings)
     documents = rag.retrieve("q")
     assert [query for query, _ in store.queries] == ["q", "r1", "r2"]
     assert all(k == settings.search_k for _, k in store.queries)
-    assert [d.metadata["chunk_id"] for d in documents] == ["a", "b", "c"]
+    # "b" is found by two queries, so it outranks the original question's top hit.
+    assert ids(documents) == ["b", "a", "c"]
+
+
+def test_rewrites_reach_the_context_when_the_question_fills_k(settings):
+    settings = settings.model_copy(update={"search_k": 2})
+    store = Store(
+        {"q": [chunk("a"), chunk("b")], "r1": [chunk("c"), chunk("b")], "r2": [chunk("c")]}
+    )
+    rag = pipeline(store, ["r1\nr2"], settings)
+    documents = rag.retrieve("q")
+    context = rag.build_context(documents)
+    assert ids(documents)[:2] == ["c", "b"]
+    assert "[§c," in context
+    assert "[§a," not in context
 
 
 def test_answer_uses_cited_context(settings):

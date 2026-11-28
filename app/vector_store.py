@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 COLLECTION = "document"
 BATCH_SIZE = 128
-EMBEDDING_ADAPTER_VERSION = 1
+EMBEDDING_ADAPTER_VERSION = 2  # 2: unprefixed passages via /api/embed
 
 
 def index_fingerprint(pdf_path: Path, settings: Settings) -> str:
