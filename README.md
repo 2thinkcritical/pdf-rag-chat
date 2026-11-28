@@ -1,45 +1,79 @@
-# Raft Chat
+# PDF RAG Chat
 
-Демонстрационный RAG-чат по приложенному PDF HIPAA (редакция 2013 года), выполненный как тестовое задание для компании Raft. FastAPI отвечает за API, Gradio — за интерфейс, PostgreSQL хранит историю, Chroma — векторный индекс, Ollama создаёт embeddings, OpenAI генерирует ответы. Документ исторический; ответы необходимо сверять с первоисточником.
+[![checks](https://github.com/2thinkcritical/pdf-rag-chat/actions/workflows/checks.yml/badge.svg)](https://github.com/2thinkcritical/pdf-rag-chat/actions/workflows/checks.yml) ![Python 3.12](https://img.shields.io/badge/python-3.12-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Приложение рассчитано на одного пользователя и локальный запуск. Общая история защищена токеном API; интерфейс доступен всем, кто имеет доступ к локальному компьютеру. Публичный доступ, многопользовательские аккаунты и production-развёртывание не предусмотрены.
+A retrieval-augmented chat over the bundled HIPAA Administrative Simplification PDF (March 2013 compilation). Answers quote the source and cite the section and PDF page, for example `[§164.512, p.88]`. It started as a take-home assignment for Raft.
 
-## Запуск через Docker Compose
+**Stack:** FastAPI API · Gradio UI · PostgreSQL for history · Chroma vector index · Ollama embeddings · OpenAI answers · nginx · Docker Compose.
 
-Нужны Docker с Compose, запущенный Ollama и ключ OpenAI. Первый запуск создаёт индекс и может занять несколько минут.
+The document is historical, so check answers against the primary source. This is a local, single-user prototype. It is not a medical or legal tool.
+
+## Run with Docker Compose
+
+Requires Docker with Compose, a running [Ollama](https://ollama.com), and an OpenAI API key. The first start builds the index, which can take a few minutes.
 
 ```bash
-cp .env_example .env
-openssl rand -hex 32  # вставьте результат в API_TOKEN
-openssl rand -hex 32  # вставьте другой результат в POSTGRES_PASSWORD
+cp .env.example .env
+openssl rand -hex 32   # paste into API_TOKEN
+openssl rand -hex 32   # paste a different value into POSTGRES_PASSWORD
 ollama pull mxbai-embed-large
 docker compose up --build
 ```
 
-Укажите также `OPENAI_API_KEY` в `.env`. Откройте http://localhost:8080. На Linux Ollama должен принимать подключения из Docker; адрес задаётся `OLLAMA_EMBEDDING_BASE_URL`. Индекс и история сохраняются в Docker volumes. `docker compose down` останавливает сервисы, сохраняя данные.
+Set `OPENAI_API_KEY` in `.env` as well, then open http://localhost:8080. On Linux, Ollama must accept connections from Docker; set the address with `OLLAMA_EMBEDDING_BASE_URL`. The index and the history persist in Docker volumes. `docker compose down` stops the services and keeps the data.
 
-Проверка готовности: `curl http://localhost:8080/health`. API использует `Authorization: Bearer <API_TOKEN>` для чата и истории. Для запросов из терминала экспортируйте токен в переменную окружения, не помещая его в историю команд:
+## API
+
+Every endpoint except `/live` and `/health` requires `Authorization: Bearer <API_TOKEN>`. Through nginx, the API is served under `/api/`:
 
 ```bash
 curl http://localhost:8080/api/chat -H "Authorization: Bearer $API_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"text":"What is HIPAA?"}'
+  -H 'Content-Type: application/json' -d '{"text":"When may covered entities disclose PHI without authorization?"}'
 ```
 
-`GET /api/history?limit=50` возвращает последние сообщения; `before_id` позволяет получить предыдущую страницу. `DELETE /api/history` удаляет всю общую историю. `GET /api/document-info` возвращает сведения о PDF. `/live` проверяет жив ли процесс, `/health` — доступность PostgreSQL и наличие инициализированного индекса, но не доступность внешних провайдеров.
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /chat` | Answer a question (1–4000 characters). Returns 429 while another answer is being generated |
+| `GET /history?limit=50&before_id=…` | Latest exchanges in display order; `before_id` pages backwards |
+| `DELETE /history` | Clear the history |
+| `GET /document-info` | Title and file name of the indexed PDF |
+| `GET /live` | Process liveness |
+| `GET /health` | Readiness: PostgreSQL reachable and index loaded (model providers are not checked) |
 
-## Проверки
+## How it works
 
-Для разработки нужен Python 3.11 и uv:
+```text
+question ─► rewrite ×3 (LLM) ─► vector search per query ─► dedupe by chunk ─► top-k within budget
+                                                                                    │
+            answer with quotes and [§section, p.page] ◄── grounded prompt (LLM) ◄──┘
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `app/settings.py` | Typed settings from the environment, validated at startup |
+| `app/pdf_chunks.py` | Layout-specific parser: skips tables of contents and keeps part, subpart, section and page for every chunk |
+| `app/vector_store.py` | Persistent Chroma index keyed by a fingerprint of the PDF and indexing settings; a completion marker prevents serving a partial build |
+| `app/embeddings.py` | Ollama embedding client with explicit timeouts |
+| `app/rag.py` | Multi-query retrieval, context budget and the answer chain |
+| `app/main.py` | HTTP API, token check, single-flight answer generation, history |
+| `app/database.py` | History table and a lazily created engine |
+| `frontend/gradio_app.py` | UI that keeps the API token server-side |
+
+The parser targets this PDF's layout and is not a general PDF parser. Changing the PDF, the embedding model or the chunking settings creates a new index directory; older ones remain in the volume. Previous turns are displayed but not sent to the model.
+
+## Development
+
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync --frozen --extra dev
-./check_all.sh
+uv sync --frozen
+uv run pytest --cov
+uv run ruff check . && uv run ruff format --check .
+uv run mypy
 ```
 
-Скрипт запускает Ruff, mypy и pytest. Тесты API используют SQLite и заглушку LLM; для настоящего ответа необходимы PostgreSQL, Ollama и OpenAI. CI дополнительно собирает Docker-образы.
+The tests need no network or API keys. API tests use SQLite and a fake pipeline. RAG tests use a scripted chat model. Index tests build a real Chroma index with deterministic fake embeddings. Parser tests check every chunk against the text of its page. CI runs the same checks and builds the Docker image.
 
-## Устройство и ограничения
+## Limitations
 
-Парсер специализирован под структуру приложенного PDF: он исключает оглавления и сохраняет для каждого чанка секцию и страницу. Индекс зависит от содержимого PDF, модели и настроек разбиения; при изменении создаётся новый. Старые индексы остаются в volume. MultiQueryRetriever получает несколько вариантов вопроса, затем генератор отвечает по ограниченному контексту. История отображается, но предыдущие реплики не передаются модели.
-
-Цитаты формирует LLM, автоматическая проверка их достоверности и оценочный набор RAG пока отсутствуют. Нет гарантий корректности ответов, защиты от всех prompt-инъекций, разграничения пользователей или распределённого ограничения запросов. Это прототип, а не медицинский или юридический инструмент.
+Citations are generated by the model. Nothing checks them automatically, and there is no RAG evaluation set yet. There is no guarantee of correct answers, no complete protection against prompt injection, no per-user separation and no distributed rate limiting.

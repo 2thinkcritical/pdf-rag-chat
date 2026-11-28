@@ -8,17 +8,19 @@ import hashlib
 import re
 from pathlib import Path
 
-import fitz
-from langchain.schema import Document
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+import pymupdf
+from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 PARSER_VERSION = 2
-PART = re.compile(r"^PART\s+(\d{3})[—–-]")
+# Em and en dashes; each character class adds a literal hyphen last.
+DASHES = "\u2014\u2013"
+PART = re.compile(rf"^PART\s+(\d{{3}})[{DASHES}-]")
 SECTION = re.compile(r"^§\s*(\d{3}\.\d+)\s{2,}(.+)")
-SUBPART = re.compile(r"^Subpart\s+([A-Z])(?:[—– -]|$)")
+SUBPART = re.compile(rf"^Subpart\s+([A-Z])(?:[{DASHES} -]|$)")
 
 
-def parse_pdf(pdf_path: str, chunk_size: int, chunk_overlap: int) -> list[Document]:
+def parse_pdf(pdf_path: Path, chunk_size: int, chunk_overlap: int) -> list[Document]:
     if not 0 <= chunk_overlap < chunk_size:
         raise ValueError("Require 0 <= CHUNK_OVERLAP < CHUNK_SIZE")
     splitter = RecursiveCharacterTextSplitter(
@@ -52,13 +54,13 @@ def parse_pdf(pdf_path: str, chunk_size: int, chunk_overlap: int) -> list[Docume
                             "page_start": page_number,
                             "page_end": page_number,
                             "chunk_id": hashlib.sha256(identity.encode()).hexdigest(),
-                            "source": Path(pdf_path).name,
+                            "source": pdf_path.name,
                         },
                     )
                 )
         buffer.clear()
 
-    with fitz.open(pdf_path) as pdf:
+    with pymupdf.open(pdf_path) as pdf:
         for page in pdf:
             page_number = page.number + 1
             # The first four lines are the running title, date, whitespace and page number.
@@ -69,11 +71,10 @@ def parse_pdf(pdf_path: str, chunk_size: int, chunk_overlap: int) -> list[Docume
             for line in lines:
                 line = line.rstrip()
                 # Only uppercase Part headings without dot leaders denote body boundaries.
-                if match := PART.match(line):
-                    if ".." not in line:
-                        flush()
-                        part, subpart, section, title = match[1], "", "", ""
-                        in_preamble, saw_source = True, False
+                if (match := PART.match(line)) and ".." not in line:
+                    flush()
+                    part, subpart, section, title = match[1], "", "", ""
+                    in_preamble, saw_source = True, False
                 if in_preamble:
                     if line.startswith("SOURCE:"):
                         saw_source = True
@@ -94,3 +95,10 @@ def parse_pdf(pdf_path: str, chunk_size: int, chunk_overlap: int) -> list[Docume
     if not documents:
         raise ValueError("No HIPAA body sections found; document layout is unsupported")
     return documents
+
+
+def pdf_title(pdf_path: Path) -> str:
+    """The PDF's metadata title, or its file name without extension."""
+    with pymupdf.open(pdf_path) as pdf:
+        title = (pdf.metadata or {}).get("title") or ""
+    return title.strip() or pdf_path.stem
