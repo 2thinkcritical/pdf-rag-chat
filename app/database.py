@@ -1,23 +1,13 @@
-from collections.abc import Generator
-from datetime import datetime
+"""Chat history storage. The engine is created on first use, not at import."""
 
-from sqlalchemy import DateTime, String, Text, create_engine
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from functools import cache
+
+from sqlalchemy import DateTime, Engine, String, Text, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from app.config import get_database_url
-
-# Получаем URL базы данных из конфигурации
-DATABASE_URL = get_database_url()
-
-# Создаем движок SQLAlchemy
-engine = create_engine(
-    DATABASE_URL, pool_pre_ping=True, connect_args={"connect_timeout": 5}
-)
-
-# Создаем фабрику сессий
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-# Создаем базовый класс для моделей
+from app.settings import get_settings
 
 
 class Base(DeclarativeBase):
@@ -25,26 +15,37 @@ class Base(DeclarativeBase):
 
 
 class Message(Base):
-    """Модель для хранения сообщений чата"""
+    """One question/answer exchange."""
 
     __tablename__ = "messages"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_message: Mapped[str] = mapped_column(Text)
     bot_response: Mapped[str] = mapped_column(Text)
-    timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
     user_id: Mapped[str] = mapped_column(String(50), default="user")
 
 
-def get_db() -> Generator[Session, None, None]:
-    """Получить сессию базы данных"""
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+@cache
+def get_engine() -> Engine:
+    return create_engine(
+        get_settings().database_url, pool_pre_ping=True, connect_args={"connect_timeout": 5}
+    )
+
+
+@cache
+def _session_factory() -> sessionmaker[Session]:
+    return sessionmaker(bind=get_engine(), autoflush=False)
+
+
+def get_db() -> Iterator[Session]:
+    """FastAPI dependency yielding a session that is closed after the request."""
+    with _session_factory()() as session:
+        yield session
 
 
 def init_db() -> None:
-    """Инициализировать базу данных (создать таблицы)"""
-    Base.metadata.create_all(bind=engine)
+    """Create the single table. A schema this small does not warrant migrations yet."""
+    Base.metadata.create_all(bind=get_engine())
