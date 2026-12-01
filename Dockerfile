@@ -1,5 +1,5 @@
 # One image for both the API and the UI; docker-compose.yml picks the command.
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 COPY --from=ghcr.io/astral-sh/uv:0.10.10 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
@@ -10,7 +10,7 @@ COPY app/ ./app/
 COPY frontend/ ./frontend/
 RUN uv sync --frozen --no-dev --no-editable
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 RUN useradd --create-home appuser
 WORKDIR /app
 COPY --from=build --chown=appuser:appuser /app /app
